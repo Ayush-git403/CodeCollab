@@ -11,6 +11,7 @@ import Terminal2 from "../components/Terminal2";
 import useWebContainer from "../hooks/useWebContainer";
 import useResize from "../hooks/useResize";
 import useFileChanges from "../hooks/useFileChanges";
+import useCollabEditor from "../hooks/useCollabEditor";
 import FileChangeCenter from "../components/FileChangeCenter";
 
 const COLORS = [
@@ -124,6 +125,7 @@ export default function Room() {
   const isRemoteUpdate = useRef(false);
   const previewRef = useRef(false);
   const syncTimers = useRef({}); // debounce timers for editor → container sync
+  const codeChangeTimers = useRef({}); // debounce timers for server-memory sync
   const pulledRef = useRef(new Set()); // files imported from the terminal
   const appFrameRef = useRef(null); // iframe showing the running dev server
   const menuRef = useRef(null); // navbar menu container (for outside-click)
@@ -146,11 +148,55 @@ export default function Room() {
     scanFiles,
   } = useWebContainer();
 
+  // Runs on every text change of the file you are live-editing
+  // (yours or a teammate's): keeps the cache, terminal copy and server memory fresh
+  const handleDocText = (filename, text, isLocal) => {
+    fileContentCache.current[filename] = text;
+
+    clearTimeout(syncTimers.current[filename]);
+    syncTimers.current[filename] = setTimeout(
+      () => syncFile(filename, text),
+      400,
+    );
+
+    if (isLocal) {
+      clearTimeout(codeChangeTimers.current[filename]);
+      codeChangeTimers.current[filename] = setTimeout(
+        () => socket.emit("code_change", { roomId, filename, content: text }),
+        800,
+      );
+    }
+  };
+
+  // Live co-editing (Yjs): simultaneous typing merges instead of overwriting
+  const collab = useCollabEditor({
+    roomId,
+    username,
+    color: userColor,
+    onText: handleDocText,
+  });
+
+  const startLive = async (editor, filename) => {
+    const ok = await collab.attach({ editor, filename });
+    if (ok === false) {
+      addToast("Live co-editing is unavailable for this file. Using basic sync.");
+    }
+  };
+
   useEffect(() => {
     activeFileRef.current = activeFile;
   }, [activeFile]);
   useEffect(() => {
     if (activeFile?.name) changes.checkFile(activeFile.name);
+  }, [activeFile?.name]);
+  useEffect(() => {
+    // Start (or move) the live session when the active file changes.
+    // First load and remounts are handled in handleEditorMount.
+    if (!activeFile) {
+      collab.detach();
+      return;
+    }
+    if (editorRef.current) startLive(editorRef.current, activeFile.name);
   }, [activeFile?.name]);
   useEffect(() => {
     previewRef.current = preview;
@@ -257,6 +303,9 @@ export default function Room() {
     });
 
     socket.on("code_update", ({ filename, content }) => {
+      // The live co-editing session owns the file you have open
+      if (collab.boundFile() === filename) return;
+
       fileContentCache.current[filename] = content;
       syncFile(filename, content);
       if (activeFileRef.current?.name === filename && editorRef.current) {
@@ -265,22 +314,23 @@ export default function Room() {
         editorRef.current.setValue(content);
         if (position) editorRef.current.setPosition(position);
         isRemoteUpdate.current = false;
-        if (previewRef.current) {
-          const htmlFile = Object.keys(fileContentCache.current).find((n) =>
-            n.endsWith(".html"),
+      }
+      if (previewRef.current) {
+        const htmlFile = Object.keys(fileContentCache.current).find((n) =>
+          n.endsWith(".html"),
+        );
+        if (htmlFile)
+          setPreviewContent(
+            buildPreviewHtml(
+              fileContentCache.current[htmlFile],
+              fileContentCache.current,
+            ),
           );
-          if (htmlFile)
-            setPreviewContent(
-              buildPreviewHtml(
-                fileContentCache.current[htmlFile],
-                fileContentCache.current,
-              ),
-            );
-        }
       }
     });
 
     socket.on("file_content", ({ filename, content }) => {
+      if (collab.boundFile() === filename) return;
       fileContentCache.current[filename] = content;
       if (activeFileRef.current?.name === filename && editorRef.current) {
         isRemoteUpdate.current = true;
@@ -309,6 +359,7 @@ export default function Room() {
       setFiles((prev) => {
         const remaining = prev.filter((f) => f.name !== filename);
         if (activeFileRef.current?.name === filename) {
+          collab.detach(); // end the live session before the editor model changes
           const next = remaining.find((f) => f.type !== "folder");
           if (next) {
             setActiveFile(next);
@@ -334,6 +385,10 @@ export default function Room() {
     });
 
     socket.on("file_renamed", ({ oldName, newName, language, message }) => {
+      // Let the server move the live document to the new name
+      if (collab.boundFile() === oldName) {
+        socket.emit("collab_rename", { roomId, oldName, newName });
+      }
       fileContentCache.current[newName] =
         fileContentCache.current[oldName] ?? "";
       delete fileContentCache.current[oldName];
@@ -410,13 +465,24 @@ export default function Room() {
   const handleEditorMount = (editor, monaco) => {
     editorRef.current = editor;
     monacoRef.current = monaco;
+
+    // When this editor goes away (HTML preview, last tab closed, leaving the
+    // room), end its live session
+    editor.onDidDispose(() => {
+      if (editorRef.current !== editor) return; // a newer editor took over
+      editorRef.current = null;
+      collab.detach();
+    });
+
     if (activeFileRef.current) {
       const content =
         fileContentCache.current[activeFileRef.current.name] || "";
       editor.setValue(content);
     }
+
+    // Fallback only: used when live co-editing is not running for this file
     editor.onDidChangeModelContent(() => {
-      if (isRemoteUpdate.current) return;
+      if (collab.isLive() || isRemoteUpdate.current) return;
       const file = activeFileRef.current;
       if (!file) return;
       const content = editor.getValue();
@@ -430,19 +496,9 @@ export default function Room() {
       );
 
       socket.emit("code_change", { roomId, filename: file.name, content });
-      if (previewRef.current) {
-        const htmlFile = Object.keys(fileContentCache.current).find((n) =>
-          n.endsWith(".html"),
-        );
-        if (htmlFile)
-          setPreviewContent(
-            buildPreviewHtml(
-              fileContentCache.current[htmlFile],
-              fileContentCache.current,
-            ),
-          );
-      }
     });
+
+    if (activeFileRef.current) startLive(editor, activeFileRef.current.name);
   };
 
   const handleSelectFile = (file) => {
@@ -467,6 +523,7 @@ export default function Room() {
     });
     localStorage.setItem(`active_${roomId}`, file.name);
     if (editorRef.current && monacoRef.current) {
+      collab.detach(); // end the live session before the model is swapped
       const content = fileContentCache.current[file.name] ?? "";
       const newModel = monacoRef.current.editor.createModel(
         content,
@@ -475,7 +532,6 @@ export default function Room() {
       const oldModel = editorRef.current.getModel();
       editorRef.current.setModel(newModel);
       if (oldModel) oldModel.dispose();
-      socket.emit("get_file_content", { roomId, filename: file.name });
     }
   };
 
@@ -557,10 +613,17 @@ export default function Room() {
     setRunning(false);
   };
 
+  // Current text of the open file (falls back to the cache while the editor
+  // is not mounted, e.g. in HTML preview)
+  const getActiveContent = () =>
+    editorRef.current
+      ? editorRef.current.getValue()
+      : (fileContentCache.current[activeFileRef.current?.name] ?? "");
+
   const saveCode = async () => {
-    if (!activeFile || !editorRef.current) return;
+    if (!activeFile) return;
     setSaveStatus("saving");
-    const content = editorRef.current.getValue();
+    const content = getActiveContent();
     fileContentCache.current[activeFile.name] = content;
 
     const res = await changes.saveFile({
@@ -574,7 +637,8 @@ export default function Room() {
   };
 
   const downloadCode = () => {
-    const blob = new Blob([editorRef.current.getValue()], {
+    if (!activeFile) return;
+    const blob = new Blob([getActiveContent()], {
       type: "text/plain",
     });
     const a = document.createElement("a");
