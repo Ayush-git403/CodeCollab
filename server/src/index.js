@@ -14,8 +14,7 @@ const createYjsServer = require("./socket/yjsServer");
 const { router: revisionRoutes } = require("./routes/revisions");
 const registerChangeTracker      = require("./socket/changeTracker");
 const registerCollab = require("./socket/collab");
-// ...
-io.on("connection", (socket) => registerCollab(io, socket));
+
 
 const app = express();
 const server = http.createServer(app);
@@ -29,6 +28,7 @@ const io = new Server(server, {
     methods: ["GET", "POST"],
   },
 });
+ io.on("connection", (socket) => registerCollab(io, socket));
 
 app.use(
   cors({

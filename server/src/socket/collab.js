@@ -1,5 +1,5 @@
 const Y  = require("yjs");
-const db = require("../db"); // same require as your revisions.js
+const db = require("../models"); // same require as your revisions.js
 
 // One live Y.Doc per open file. key = "roomId::filename"
 const docs = new Map();
